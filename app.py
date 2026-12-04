@@ -11,7 +11,7 @@ import streamlit as st
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
-MODEL_PATH = os.path.join(BASE_DIR, "model", "model_bundle.joblib")
+MODEL_PATH = os.path.join(BASE_DIR, "model_bundle.joblib")
 
 import ml_pipeline as mp  # noqa: E402  (ön işleme fonksiyonları, model dosyasıyla birlikte gerekir)
 
