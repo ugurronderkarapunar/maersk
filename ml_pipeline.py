@@ -1,5 +1,6 @@
-"""Tahmin için gereken ön işleme fonksiyonları. Eğitim kodu burada yoktur."""
+"""Tahmin için ön işleme ve model fonksiyonları. Eğitim kodu burada yoktur."""
 import logging
+import platform
 import re
 
 import numpy as np
@@ -12,6 +13,30 @@ from sklearn.preprocessing import StandardScaler
 logger = logging.getLogger(__name__)
 
 UNSEEN_BINARY_VALUE = -1
+VERSION_KEYS = ("scikit-learn", "imbalanced-learn", "pandas", "numpy")
+
+
+# ---------------------------------------------------------------------
+# Sürüm kontrolü
+# ---------------------------------------------------------------------
+def env_versions() -> dict:
+    """Bu ortamdaki kritik kütüphane sürümleri."""
+    import imblearn
+    import sklearn
+    return {"python": platform.python_version(), "scikit-learn": sklearn.__version__,
+            "imbalanced-learn": imblearn.__version__, "pandas": pd.__version__,
+            "numpy": np.__version__}
+
+
+def version_warnings(bundle: dict) -> list[str]:
+    """Eğitimdeki ve şu anki sürümleri karşılaştırır, uyuşmazlık varsa uyarı üretir."""
+    saved = bundle.get("meta", {}).get("versions")
+    if not saved:
+        return ["Bu model dosyasında sürüm bilgisi yok; sürüm uyuşmazlığı kontrol edilemiyor."]
+    current = env_versions()
+    diffs = [f"{k}: eğitimde {v}, şu an {current.get(k)}"
+             for k, v in saved.items() if k in VERSION_KEYS and current.get(k) != v]
+    return ["Sürüm uyuşmazlığı, tahminler hatalı olabilir: " + "; ".join(diffs)] if diffs else []
 
 
 # ---------------------------------------------------------------------
@@ -82,7 +107,7 @@ def apply_missing_indicators(X: pd.DataFrame, cols: list[str]) -> pd.DataFrame:
 
 
 class _ScaledImputer(BaseEstimator, TransformerMixin):
-    """KNN doldurma: standartlaştırıp doldurur, sonra geri çevirir."""
+    """KNN doldurma: standartlaştırıp doldurur, sonra geri çevirir. Modeldeki sınıf bu isimle gerekir."""
 
     def __init__(self, n_neighbors: int = 5):
         self.n_neighbors = n_neighbors
@@ -176,9 +201,6 @@ def apply_encoder(X: pd.DataFrame, enc: dict) -> pd.DataFrame:
     return out
 
 
-# ---------------------------------------------------------------------
-# Tahmin
-# ---------------------------------------------------------------------
 def transform_new_data(df: pd.DataFrame, bundle: dict) -> pd.DataFrame:
     """Eğitimdeki ön işleme adımlarını aynı sırayla yeni veriye uygular."""
     prep = bundle["preprocess"]
@@ -194,17 +216,79 @@ def transform_new_data(df: pd.DataFrame, bundle: dict) -> pd.DataFrame:
     return X[prep["keep_cols"]]
 
 
-def predict_one(bundle: dict, values: dict) -> dict:
-    """Tek kayıt için tahmin. Verilmeyen girdiler eğitim varsayılanıyla (medyan/mod) doldurulur."""
-    row = {s["name"]: s["default"] for s in bundle["input_schema"]}
-    row.update(values)
-    df = pd.DataFrame([row])
-    for s in bundle["input_schema"]:
+# ---------------------------------------------------------------------
+# Girdi doğrulama
+# ---------------------------------------------------------------------
+def validate_inputs(bundle: dict, values: dict) -> tuple[list[str], list[str]]:
+    """Girdileri eğitim şemasına göre denetler. (hatalar, uyarılar) döndürür; hata varsa tahmin yapılmamalı."""
+    errors, warnings = [], []
+    schema = {s["name"]: s for s in bundle["input_schema"]}
+    for name, value in values.items():
+        s = schema.get(name)
+        if s is None:
+            continue
+        label = name.replace("_", " ")
+        is_missing = value is None or (not isinstance(value, str) and pd.isna(value))
+        if is_missing:
+            if not s["allows_missing"]:
+                warnings.append(f"{label}: boş bırakıldı; eğitim verisindeki tipik değerle doldurulacak.")
+            continue
         if s["kind"] == "numeric":
+            try:
+                f = float(value)
+            except (TypeError, ValueError):
+                errors.append(f"{label}: sayısal bir değer bekleniyor.")
+                continue
+            if not np.isfinite(f):
+                errors.append(f"{label}: geçerli bir sayı değil.")
+            elif f < s["min"] or f > s["max"]:
+                warnings.append(f"{label}: {f:g} eğitim aralığının ({s['min']:.4g}–{s['max']:.4g}) "
+                                "dışında; sonuç daha az güvenilir olabilir.")
+        elif s["categories"] and value not in s["categories"]:
+            warnings.append(f"{label}: '{value}' eğitimde görülmemiş; bilinmeyen kategori olarak işlenecek.")
+    return errors, warnings
+
+
+# ---------------------------------------------------------------------
+# Tahmin (toplu ve tekil)
+# ---------------------------------------------------------------------
+def build_frame(bundle: dict, rows: list[dict]) -> pd.DataFrame:
+    """Satırları eğitim varsayılanlarıyla tamamlar ve sayısal kolonları düzeltir."""
+    schema = bundle["input_schema"]
+    defaults = {s["name"]: s["default"] for s in schema}
+    df = pd.DataFrame([{**defaults, **row} for row in rows])
+    for s in schema:
+        if s["kind"] == "numeric" and s["name"] in df.columns:
             df[s["name"]] = pd.to_numeric(df[s["name"]], errors="coerce").astype(float)
-    proba = bundle["pipeline"].predict_proba(transform_new_data(df, bundle))[0]
+    return df
+
+
+def predict_proba_many(bundle: dict, rows: list[dict]) -> np.ndarray:
+    """Birden fazla satır için olasılık matrisi; ön işleme ve model tek seferde çalışır."""
+    if not rows:
+        return np.empty((0, len(bundle["class_names"])))
+    df = build_frame(bundle, rows)
+    return bundle["pipeline"].predict_proba(transform_new_data(df, bundle))
+
+
+def predict_many(bundle: dict, rows: list[dict], threshold: float | None = None) -> list[dict]:
+    """Birden fazla kayıt için sonuç listesi. threshold verilmezse modelin eşiği kullanılır."""
     names = bundle["class_names"]
     binary = bundle["problem_type"] == "binary"
-    idx = int(proba[1] >= bundle["threshold"]) if binary else int(proba.argmax())
-    return {"tahmin": names[idx], "olasiliklar": {n: float(p) for n, p in zip(names, proba)},
-            "esik": bundle["threshold"], "pozitif": names[1] if binary else None}
+    used = (bundle["threshold"] if threshold is None else threshold) if binary else None
+    results = []
+    for p in predict_proba_many(bundle, rows):
+        idx = int(p[1] >= used) if binary else int(np.argmax(p))
+        results.append({
+            "tahmin": names[idx],
+            "olasiliklar": {n: float(v) for n, v in zip(names, p)},
+            "esik": used,
+            "pozitif": names[1] if binary else None,
+            "skor": float(p[1]) if binary else float(np.max(p)),
+        })
+    return results
+
+
+def predict_one(bundle: dict, values: dict, threshold: float | None = None) -> dict:
+    """Tek kayıt için tahmin. Verilmeyen girdiler eğitim varsayılanıyla doldurulur."""
+    return predict_many(bundle, [values], threshold)[0]
