@@ -9,11 +9,11 @@ import pandas as pd
 import streamlit as st
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, BASE_DIR)
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
 MODEL_PATH = os.path.join(BASE_DIR, "model", "model_bundle.joblib")
 
-# Model dosyasının içindeki ön işleme fonksiyonları ml_pipeline'dan gelir; import zorunludur.
-import ml_pipeline as mp  # noqa: E402
+import ml_pipeline as mp  # noqa: E402  (ön işleme fonksiyonları, model dosyasıyla birlikte gerekir)
 
 
 @st.cache_resource(show_spinner="Model yükleniyor...")
